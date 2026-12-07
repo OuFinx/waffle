@@ -5,6 +5,6 @@ import PackageDescription
 let package = Package(
     name: "Bench",
     platforms: [.macOS(.v15)],
-    dependencies: [.package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.17.4")],
+    dependencies: [.package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.5")],
     targets: [.executableTarget(name: "Bench", dependencies: [.product(name: "FluidAudio", package: "FluidAudio")], path: "Sources/Bench", swiftSettings: [.swiftLanguageMode(.v5)])]
 )

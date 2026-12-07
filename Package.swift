@@ -7,7 +7,7 @@ let package = Package(
     platforms: [.macOS(.v15)],
     dependencies: [
         // Speech recognition (Parakeet), voice detection and speaker diarization, all Core ML on the Neural Engine.
-        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.17.4"),
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.5"),
     ],
     targets: [
         .executableTarget(
