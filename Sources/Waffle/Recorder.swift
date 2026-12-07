@@ -387,6 +387,11 @@ actor Source {
     private var busy = false  // a piece is being worked on
     private var failed = false
     private var tape = Tape()
+    // The mic only: the call's sound taken out of it (Echo.swift), with the system audio as the reference; nil if it could not load.
+    private lazy var canceller: EchoCanceller? = {
+        do { return try EchoCanceller() } catch { log.error("echo canceller: \(String(describing: error), privacy: .public)"); return nil }
+    }()
+    private var cancelled = (with: 0, without: 0)  // chunks since the last report that had the system audio as reference, and that had none
     // Recent audio for the echo check (system audio only): the pieces of the last 5 s, as they came.
     private var recentPieces: [Piece] = []
     // Live speaker labels (system audio only): its own clock, as it is fed room noise for gaps of at most 2 s.
@@ -410,6 +415,7 @@ actor Source {
         let at = fed + pending.count
         if !clock.anchors.isEmpty, p.ms - clock.ms(at) > 300 {
             // Nothing came for a while (nothing played, the mic was muted, the Mac slept): the window before is done.
+            if name == "mic" { canceller?.reset() }  // its filter followed a stream that is no longer there
             await drain()
             run(windower.flush())
             clock.mark(sample: fed, ms: p.ms, tolerance: 0)
@@ -427,7 +433,12 @@ actor Source {
     private func process(_ input: [Float]) async {
         let ms = clock.ms(fed)
         var x = input
-        rec.loud(name, input, ms)
+        if name == "mic", let a = canceller {
+            let ref = await rec.reference(endMs: ms + 256, count: chunk)
+            if ref != nil { cancelled.with += 1 } else { cancelled.without += 1 }
+            do { x = try a.process(mic: x, ref: ref ?? quiet(chunk)) } catch { log.error("echo canceller: \(String(describing: error), privacy: .public)"); a.reset() }
+        }
+        rec.loud(name, x, ms)
         if name == "mic", let ref = await rec.reference(endMs: ms + 256, count: chunk + 8000), echoLike(x, ref, maxLag: 8000) {  // also in headphones (AirPods Max let the call into their mic, up to 500 ms late)
             x = quiet(chunk)  // the call coming back into the mic
         }
@@ -498,8 +509,9 @@ actor Source {
 
     /// The passes since the last call, for the log.
     func report() -> String {
-        defer { stats = (0, 0, 0) }
-        return "\(stats.passes) passes, \(stats.empty) heard nothing in speech, \(stats.words) words"
+        defer { stats = (0, 0, 0); cancelled = (0, 0) }
+        let aec = name == "mic" ? ", echo canceller \(canceller == nil ? "off" : "\(cancelled.with) chunks with reference, \(cancelled.without) without, delay \(canceller!.delay / 16) ms")" : ""
+        return "\(stats.passes) passes, \(stats.empty) heard nothing in speech, \(stats.words) words\(aec)"
     }
 
     /// No audio was captured for a while: what came is the end of it (the last bit padded to a chunk), the window is done. Not while a

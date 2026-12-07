@@ -12,7 +12,7 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "Waffle",
-            dependencies: [.product(name: "FluidAudio", package: "FluidAudio")],
+            dependencies: [.product(name: "FluidAudio", package: "FluidAudio"), "LocalVQEAECFrontend"],
             path: "Sources/Waffle",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
@@ -23,12 +23,14 @@ let package = Package(
             path: "Sources/WaffleCheck",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
-        // The echo bench (`swift run -c release WaffleBench <set dir> <cache dir>`, see Tools/echo/main.swift); shares Logic.swift and Engine.swift.
+        // The echo bench (`swift run -c release WaffleBench <set dir> <cache dir>`, see Tools/echo/main.swift); shares Logic.swift, Engine.swift and Echo.swift.
         .executableTarget(
             name: "WaffleBench",
-            dependencies: [.product(name: "FluidAudio", package: "FluidAudio")],
+            dependencies: [.product(name: "FluidAudio", package: "FluidAudio"), "LocalVQEAECFrontend"],
             path: "Tools/echo",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        // LocalVQE's echo filter (delay estimation, adaptive filter) in C++, from soniqo/speech-swift: see assets/localvqe/README.md.
+        .target(name: "LocalVQEAECFrontend", path: "Sources/LocalVQEAECFrontend", publicHeadersPath: "include"),
     ]
 )

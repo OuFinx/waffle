@@ -1,7 +1,7 @@
 // Echo bench: `swift run -c release WaffleBench <set dir> <cache dir>`. How the mic path handles the call's sound coming back into the mic when the user is on speakers, and what each way of handling it costs.
 // The system stream is a stretch of a real meeting (16 kHz wav, <name>.ref.json word times, <name>.off offset). The mic stream is the user's own speech (macOS voices) plus the system stream played through a room: a delay of 10-200 ms, a gain of -30 to -6 dB, a low-pass, a little reverb, noise. Some of the user's lines repeat the other side's last words, and in the "overtalk" layout the user talks over them.
 // Both streams go through the app's own code (Logic.swift, Engine.swift): the echo check per 256 ms (echoLike), voice detection, the windows and the recognizer, then replaceWindow with dropEcho.
-// Voice processing can not run on a file. The "raw" rooms are the mic without it (it fails for some device pairs); the "vp" rooms model what it leaves: the echo 25 dB further down, only 10 dB down for 200 ms after a sound starts (it adapts) and 15 dB down while the user talks (double talk). That residual model is a guess, not a measurement.
+// Voice processing can not run on a file. The "raw" rooms are the mic without it (it fails for some device pairs); the "vp" rooms model what it leaves: the echo 25 dB further down, only 10 dB down for 200 ms after a sound starts (it adapts) and 15 dB down while the user talks (double talk). That residual model is a guess, not a measurement. The "aec" rooms are the raw mic through the app's echo canceller (Echo.swift), with the exact system stream as its reference.
 // Recognition results are cached per run in <cache dir>; a run that is cached does not load the models, so the strategies after recognition can be changed and scored again quickly.
 import FluidAudio
 import Foundation
@@ -230,9 +230,21 @@ func residual(_ m: [Float], _ s: [Float], _ from: Int, _ to: Int) -> Float {
 // MARK: run
 
 let names = ["Bmr006", "Bed002", "Bro018", "ES2004a"]
-let rooms: [(String, Room)] = [(-6, 120.0, 4500), (-12, 30.0, 3500), (-20, 200.0, 3000), (-30, 60.0, 5000)].flatMap { g, d, c in
-    [("raw", Room(delayMs: d, gainDb: Float(g), cutoff: Float(c), vp: false)), ("vp", Room(delayMs: d, gainDb: Float(g), cutoff: Float(c), vp: true))]
+let rooms: [(String, Room)] = [(Float(-6), 120.0, Float(4500)), (-12, 30, 3500), (-20, 200, 3000), (-30, 60, 5000)].flatMap { (g: Float, d: Double, c: Float) -> [(String, Room)] in
+    let raw = Room(delayMs: d, gainDb: g, cutoff: c, vp: false)
+    return [("raw", raw), ("vp", Room(delayMs: d, gainDb: g, cutoff: c, vp: true)), ("aec", raw)]
 }
+
+/// The "aec" rooms: the raw mic through Waffle's echo canceller (Echo.swift), the system stream as its reference, as the app does.
+nonisolated(unsafe) var aecSeconds = 0.0, aecAudio = 0.0
+func cancelled(_ mic: [Float], _ ref: [Float]) throws -> [Float] {
+    let a = try EchoCanceller()
+    let n = mic.count / EchoCanceller.frame * EchoCanceller.frame, t = Date()
+    let y = try a.process(mic: Array(mic[..<n]), ref: Array(ref[..<n]))
+    aecSeconds += Date().timeIntervalSince(t); aecAudio += Double(n) / 16000
+    return Array(y.dropFirst(EchoCanceller.frame)) + [Float](repeating: 0, count: mic.count - n + EchoCanceller.frame)  // its 16 ms delay taken back out
+}
+var cleanLost = (aec: 0, words: 0)  // the user's words the canceller costs when nothing comes back (headphones)
 
 
 typealias Strategy = (name: String, gate: Bool, heard: ([Float], [Float]) -> (Int, Int) -> Bool)
@@ -254,9 +266,12 @@ for (mi, name) in names.enumerated() {
         let clean = zip(sc.user, noise(sc.user.count, seed: 1)).map { $0 + $1 }
         let cleanEv = try await live(clean, mic: true, key: "\(key)-clean")
         let base = score(lines(sysEv, cleanEv, heard: { _, _ in false }), sc.utts)
+        let cleanAec = score(lines(sysEv, try await live(try cancelled(clean, sc.sys), mic: true, key: "\(key)-clean-aec"), heard: { _, _ in false }), sc.utts)
+        for i in sc.utts.indices { cleanLost.aec += max(0, base.kept[i] - cleanAec.kept[i]); cleanLost.words += base.kept[i] }
         for (rname, room) in rooms.filter({ $0.1.gainDb == [-6, -12, -20, -30][mi] }) {
             let e = echo(sc.sys, room, user: sc.user, seed: UInt64(mi + 7))
-            let micA = zip(zip(sc.user, e).map { $0 + $1 }, noise(sc.user.count, seed: 2)).map { $0 + $1 }
+            var micA = zip(zip(sc.user, e).map { $0 + $1 }, noise(sc.user.count, seed: 2)).map { $0 + $1 }
+            if rname == "aec" { micA = try cancelled(micA, sc.sys) }
             let gate: ([Float], Int) -> Bool = { x, i in
                 let lo = i - 4800, ref = (lo..<(i + 4096)).map { $0 >= 0 ? sc.sys[$0] : 0 }
                 return echoLike(x, ref, maxLag: 4800)
@@ -281,7 +296,7 @@ for (mi, name) in names.enumerated() {
     }
 }
 
-let groups = ["raw turns", "raw overtalk", "vp turns", "vp overtalk"]
+let groups = ["raw turns", "raw overtalk", "vp turns", "vp overtalk", "aec turns", "aec overtalk"]
 print("\nown words lost (of words the clean mic got) / repeat lines lost / echo words in Me")
 print("strategy".padding(toLength: 44, withPad: " ", startingAt: 0) + groups.map { $0.padding(toLength: 26, withPad: " ", startingAt: 0) }.joined())
 for s in strategies {
@@ -291,3 +306,4 @@ for s in strategies {
     }
     print(s.name.padding(toLength: 44, withPad: " ", startingAt: 0) + row.joined())
 }
+print("\necho canceller with no echo (headphones): own words lost \(cleanLost.aec)/\(cleanLost.words); speed \(Int(aecAudio / max(aecSeconds, 1e-9)))x real time")

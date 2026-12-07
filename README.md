@@ -67,7 +67,7 @@ Then join a call: Waffle notices the call app taking the microphone (Zoom, Teams
 - **Names from your calendar**: the event's title names the meeting, and in a call with one other person their voice gets their name.
 - **Edge tab and popup**: a small tab at the screen edge shows live sound levels; click it for the transcript as a chat, with a notes field. Pin it to keep it open.
 - **Mute yourself in Waffle** when you mostly listen: your microphone stops being transcribed, the call still hears you. Muted in Zoom, Waffle stops transcribing you too.
-- **Headphones or speakers**: on speakers, an echo check keeps the other side's voice out of "Me" (no Apple echo cancellation: it could cut the call app's mic); on headphones, your voice stays untouched.
+- **Headphones or speakers**: on speakers, an on-device echo canceller ([LocalVQE](https://huggingface.co/LocalAI-io/LocalVQE)) and an echo check keep the other side's voice out of "Me". It works only on Waffle's own copy of your mic, so the call app keeps hearing you as before.
 - **Same microphone as the call**: Waffle listens through the mic your call app uses, so it never opens a second one (opening a Bluetooth headset's mic would switch it to its muffled call mode).
 - **Keeps going**: AirPods connecting, a monitor unplugged, the Mac waking from sleep: capture picks up again by itself.
 - **Stops by itself** when the call app releases the microphone or after a long silence.
@@ -115,6 +115,7 @@ One native SwiftUI app, no server and no web views.
 | File | Role |
 |---|---|
 | `Sources/Waffle/Recorder.swift` | Microphone (AVAudioEngine) and system audio (Core Audio process tap, ScreenCaptureKit as fallback), timed by the audio's own clock, restarted on device changes and wake; voice detection, the live windows, the echo check and Nemotron 3 speaker labels per speaker |
+| `Sources/Waffle/Echo.swift` | Echo cancellation on the mic with the system audio as the reference (LocalVQE v1.4-AEC: `Sources/LocalVQEAECFrontend` and `assets/localvqe`, Apache-2.0) |
 | `Sources/Waffle/Engine.swift` | The shared FluidAudio models (Parakeet v3 ultra, Silero, pyannote) on the Neural Engine, loaded for a call and dropped 10 minutes after, one model call at a time |
 | `Sources/Waffle/Agenda.swift` | The calendar event of a call (EventKit) |
 | `Sources/Waffle/AI.swift` | Summaries and answers through `claude -p` or `codex exec`, without tools, hooks or the user's own config |
@@ -128,4 +129,4 @@ Recognition runs on the Neural Engine; the models load when a call starts and ar
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The echo canceller (`assets/localvqe`, `Sources/LocalVQEAECFrontend`) is Apache-2.0, see [its notes](assets/localvqe/README.md).

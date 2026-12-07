@@ -13,6 +13,7 @@ BIN=$(swift build -c release --show-bin-path)
 
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/Waffle" "$APP/Contents/MacOS/Waffle"
+rm -rf "$APP/Contents/Resources/localvqe" && cp -R assets/localvqe "$APP/Contents/Resources/localvqe"  # the echo canceller's model (Echo.swift)
 
 ICONSET=$(mktemp -d)/AppIcon.iconset && mkdir "$ICONSET"
 cp assets/icon.png "$ICONSET/icon_512x512@2x.png"
