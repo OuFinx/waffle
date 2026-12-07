@@ -253,7 +253,7 @@ final class Recorder {
             switch micWatch.withLock({ $0.check(now: now / 1000, sinceAudio: micCapture.silentFor, sinceSound: micCapture.soundlessFor) }) {
             case .restart:
                 log.error("microphone delivered nothing for 3 s: restarting it")
-                micCapture.restart(after: 0, devicesChanged: true)
+                micCapture.restart(after: 0)
             case .giveUp: error("The microphone stopped sending audio: plug it in again or pick another one")
             case .muted: error("Your microphone sends only silence: is it muted?")
             case .wait: break
@@ -280,7 +280,7 @@ final class Recorder {
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self, !self.isStopped else { return }
             self.micWatch.withLock { $0 = MicWatch() }  // a microphone given up on may work now
-            self.micCapture.restart(after: 0.4, devicesChanged: true)
+            self.micCapture.restart(after: 0.4)
             self.restartSystem(after: 0.4)
         }
         deviceListener = block
@@ -292,7 +292,7 @@ final class Recorder {
             guard let self, !self.isStopped else { return }
             log.info("woke up: restarting capture")
             self.micWatch.withLock { $0 = MicWatch() }
-            self.micCapture.restart(after: 1, devicesChanged: true)
+            self.micCapture.restart(after: 1)
             self.restartSystem(after: 1)
         })
     }
@@ -425,7 +425,7 @@ actor Source {
         var x = input
         rec.loud(name, input, ms)
         if name == "mic", let ref = await rec.reference(endMs: ms + 256, count: chunk + 8000), echoLike(x, ref, maxLag: 8000) {  // also in headphones (AirPods Max let the call into their mic, up to 500 ms late)
-            x = quiet(chunk)  // the call coming back into the mic, past echo cancellation
+            x = quiet(chunk)  // the call coming back into the mic
         }
         let (heard, rms) = voiceLevel.adjust(x)  // quiet speakers heard as well as loud ones
         let p: Float
@@ -589,8 +589,9 @@ actor Source {
 // MARK: the microphone
 
 /// The microphone through a fresh AVAudioEngine each time the devices change: a reused engine can stay "running" on a device that is
-/// gone and capture nothing. Apple's voice processing cancels what the speakers play (measured at 70% volume: 71% of the played words
-/// reached the mic without it, 15% with it), unless the sound goes to headphones, where there is no echo and it only dulls the voice.
+/// gone and capture nothing. No Apple voice processing (echo cancellation): with it on, the call app's own mic went silent at times and
+/// the other side did not hear the user (also seen with Zoom: developer.apple.com/forums/thread/751100). On speakers the call's sound
+/// comes back into the mic; the echo check and dropEcho keep it out of "Me".
 /// Every engine call runs on `q` and may never return: AVAudioEngine.inputNode can hang for hours when a Bluetooth device goes away. So
 /// nothing ever waits on `q`; each build carries a generation, a newer request or a stop makes an older build's late result void, and
 /// stuckFor tells the watchdog that a build hangs.
@@ -601,7 +602,6 @@ final class MicCapture {
     // Only on q:
     private var engine: AVAudioEngine?
     private var observer: NSObjectProtocol?
-    private var noVoiceProcessing = false  // it failed on this pair of devices: the plain mic until the devices change
     // From any thread:
     private let state = Locked(State())
     private struct State { var gen = 0; var stopped = false; var busySince: Date? }
@@ -619,7 +619,7 @@ final class MicCapture {
     func start() { live.withLock { $0 = true }; restart(after: 0) }
 
     /// Build the engine again after `after` seconds; calls in between count once.
-    func restart(after: Double = 0.3, devicesChanged: Bool = false) {
+    func restart(after: Double = 0.3) {
         let g = state.withLock { s -> Int? in
             guard !s.stopped else { return nil }
             s.gen += 1
@@ -629,7 +629,6 @@ final class MicCapture {
         let now = Date()
         last.withLock { $0 = now }; lastSound.withLock { $0 = now }
         run(g, after: after) { [self] in
-            if devicesChanged { noVoiceProcessing = false }
             teardown()
             build(g)
         }
@@ -664,13 +663,6 @@ final class MicCapture {
         let e = AVAudioEngine()
         let input = e.inputNode  // where it hangs, if it does
         guard current(g) else { return }  // it came back after a newer request or a stop: its result is void
-        let hp = headphonesInUse()
-        let vp = !noVoiceProcessing && !hp
-        if vp {
-            do { try input.setVoiceProcessingEnabled(true) } catch { log.error("voice processing: \(error.localizedDescription, privacy: .public)") }
-            // It also ducks other apps' audio by default, which would make the call quieter: keep that off.
-            input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
-        }
         let fmt = input.outputFormat(forBus: 0)
         guard fmt.sampleRate > 0, fmt.channelCount > 0 else {  // a device is coming or going: look again in a moment
             if tries < 10 { run(g, after: 1) { [weak self] in self?.build(g, tries: tries + 1) } } else { live.withLock { $0 = false }; onError("No microphone found") }
@@ -689,22 +681,17 @@ final class MicCapture {
             try e.start()
             guard current(g) else { return teardown() }  // a newer request or a stop came while it started
             live.withLock { $0 = true }  // back, also after "No microphone found"
-            log.info("microphone: \(fmt.sampleRate) Hz, \(fmt.channelCount) ch, voice processing \(vp), headphones \(hp)")
+            log.info("microphone: \(fmt.sampleRate) Hz, \(fmt.channelCount) ch")
         } catch {
             log.error("microphone start: \(error.localizedDescription, privacy: .public)")
             teardown()
-            if vp {
-                noVoiceProcessing = true  // e.g. AirPods mic with the Mac's speakers: voice processing can not pair them
-                build(g, tries: tries)
-            } else {
-                onError("Microphone: \(error.localizedDescription)")
-            }
+            onError("Microphone: \(error.localizedDescription)")
         }
     }
 }
 
-/// Voice processing hands over several copies of the mic (3 to 9, by Mac) with no channel layout, and AVAudioConverter turns that into
-/// silence when it downmixes: keep one channel, the first unless it is silent and another is not.
+/// A mic can hand over several channels with no channel layout, and AVAudioConverter can turn that into silence when it downmixes: keep
+/// one channel, the first unless it is silent and another is not.
 private func oneChannel(_ buf: AVAudioPCMBuffer) -> AVAudioPCMBuffer {
     guard buf.format.channelCount > 1, let data = buf.floatChannelData,
           let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: buf.format.sampleRate, channels: 1, interleaved: false),
@@ -725,28 +712,6 @@ private func prop<T>(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, _
     var v = initial, size = UInt32(MemoryLayout<T>.size)
     AudioObjectGetPropertyData(obj, &addr, 0, nil, &size, &v)
     return v
-}
-
-/// The Mac's sound goes to headphones: AirPods or another Bluetooth headset (not one that calls itself a speaker), the headphone jack,
-/// or a USB or other device whose output says it is headphones.
-func headphonesInUse() -> Bool {
-    let out: AudioObjectID = prop(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, AudioObjectID(kAudioObjectUnknown))
-    guard out != kAudioObjectUnknown else { return false }
-    let transport: UInt32 = prop(out, kAudioDevicePropertyTransportType, 0)
-    if transport == UInt32(kAudioDeviceTransportTypeBluetooth) || transport == UInt32(kAudioDeviceTransportTypeBluetoothLE) {
-        let name = (prop(out, kAudioObjectPropertyName, "" as CFString) as String).lowercased()
-        return !["speaker", "boom", "soundlink", "homepod", "колонк"].contains { name.contains($0) }
-    }
-    if transport == UInt32(kAudioDeviceTransportTypeBuiltIn) {
-        let source: UInt32 = prop(out, kAudioDevicePropertyDataSource, 0, scope: kAudioObjectPropertyScopeOutput)
-        return source == 0x6864_706E  // 'hdpn': the headphone jack
-    }
-    var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
-    var size: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(out, &addr, 0, nil, &size) == noErr, size > 0 else { return false }
-    var streams = [AudioStreamID](repeating: 0, count: Int(size) / MemoryLayout<AudioStreamID>.size)
-    AudioObjectGetPropertyData(out, &addr, 0, nil, &size, &streams)
-    return streams.contains { prop($0, kAudioStreamPropertyTerminalType, UInt32(0)) == UInt32(kAudioStreamTerminalTypeHeadphones) }
 }
 
 // MARK: the sound the Mac plays: a Core Audio process tap

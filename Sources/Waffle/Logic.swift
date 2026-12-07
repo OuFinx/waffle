@@ -268,7 +268,7 @@ func commonRun(_ a: [String], _ b: [String]) -> Int {
 /// A "Me" line that is the speakers' sound coming back into the mic: it starts while the same words of that "Them" line were said (from a
 /// second before the line to a second after the point where the rest of the line is as long as the "Me" line, about 0.4 s a word),
 /// repeating most of it in order. Short lines (1-2 words) count only when they
-/// start with the "Them" line, where echo cancellation lets the first moment through; a short "Yes." or "Okay." a moment later is an answer.
+/// start with the "Them" line, where the echo check lets the first moment through; a short "Yes." or "Okay." a moment later is an answer.
 func isEcho(_ mine: [String], at t: Int, them: [String], at s: Int) -> Bool {
     guard !mine.isEmpty, !them.isEmpty else { return false }
     if mine.count <= 2 { return abs(t - s) <= 600 && commonRun(mine, them) == mine.count }
@@ -1249,7 +1249,7 @@ func leveled(_ x: [Float], target: Float = 0.08, most: Float = 30, reach: Int = 
 /// recognizer still gets right, so it hears each 256 ms piece at one level, up to 20 times louder; what is not above the room's own
 /// noise (followed quickly down, slowly up) stays quiet.
 struct VoiceLevel {
-    var most: Float = 20  // the microphone has its own gain control (voice processing): less there
+    var most: Float = 20  // the mic gets 8 (see Recorder), set when it had voice processing's own gain control
     private(set) var floor: Float = 0.001
 
     /// The piece as voice detection should hear it, and its loudness (RMS) as it came.
