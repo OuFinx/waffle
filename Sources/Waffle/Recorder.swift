@@ -245,6 +245,10 @@ final class Recorder {
         let (m, s) = flags.withLock { ($0.lastMic, $0.lastSys) }
         // No audio captured for 0.7 s (screen capture sends none while nothing plays; a muted mic sends none): finish the window.
         Task { if now - m > 700 { await mic.idle() }; if now - s > 700 { await sys.idle() } }
+        if ticks % 4 == 0, micCapture.running, micCapture.stuckFor == 0, callMic() != micCapture.device {  // every 2 s: the call took another mic, or began or ended
+            log.notice("microphone: the call's mic changed, following it")
+            micCapture.restart(after: 0)
+        }
         let stuck = micCapture.stuckFor
         if stuck > 5 {  // an engine call hangs: no restarts pile up behind it, the user is told
             if stuck < 5.5 { log.error("microphone: an engine call hangs for 5 s") }
@@ -612,6 +616,9 @@ final class MicCapture {
     var soundlessFor: TimeInterval { Date().timeIntervalSince(lastSound.withLock { $0 }) }
     /// Seconds the work on `q` has been going (0: none): long means an engine call hangs.
     var stuckFor: TimeInterval { state.withLock { $0.busySince.map { Date().timeIntervalSince($0) } ?? 0 } }
+    /// The call's mic it was built for (see callMic), nil for the system's default input.
+    var device: AudioObjectID? { using.withLock { $0 } }
+    private let using = Locked<AudioObjectID?>(nil)
     /// Started and not given up (no microphone found): the watchdog may restart it.
     var running: Bool { live.withLock { $0 } }
     private let live = Locked(false)
@@ -663,6 +670,13 @@ final class MicCapture {
         let e = AVAudioEngine()
         let input = e.inputNode  // where it hangs, if it does
         guard current(g) else { return }  // it came back after a newer request or a stop: its result is void
+        let asked = callMic()
+        var mic = asked
+        if var id = mic, let unit = input.audioUnit {
+            let err = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioObjectID>.size))
+            if err != noErr { log.error("microphone: can not use the call's mic (\(err)), the default one instead"); mic = nil }
+        }
+        using.withLock { $0 = asked }  // what was asked for, also when it failed: no restart every 2 s over it
         let fmt = input.outputFormat(forBus: 0)
         guard fmt.sampleRate > 0, fmt.channelCount > 0 else {  // a device is coming or going: look again in a moment
             if tries < 10 { run(g, after: 1) { [weak self] in self?.build(g, tries: tries + 1) } } else { live.withLock { $0 = false }; onError("No microphone found") }
@@ -681,7 +695,7 @@ final class MicCapture {
             try e.start()
             guard current(g) else { return teardown() }  // a newer request or a stop came while it started
             live.withLock { $0 = true }  // back, also after "No microphone found"
-            log.info("microphone: \(fmt.sampleRate) Hz, \(fmt.channelCount) ch")
+            log.notice("microphone: \(mic.map { "the call's, device \($0)" } ?? "the default", privacy: .public), \(fmt.sampleRate) Hz, \(fmt.channelCount) ch")
         } catch {
             log.error("microphone start: \(error.localizedDescription, privacy: .public)")
             teardown()
@@ -706,6 +720,16 @@ private func oneChannel(_ buf: AVAudioPCMBuffer) -> AVAudioPCMBuffer {
 }
 
 // MARK: devices
+
+/// A list of audio objects (devices, streams, processes) a property gives.
+private func objects(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> [AudioObjectID] {
+    var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(obj, &addr, 0, nil, &size) == noErr, size > 0 else { return [] }
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(obj, &addr, 0, nil, &size, &ids) == noErr else { return [] }
+    return Array(ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
+}
 
 private func prop<T>(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, _ initial: T, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> T {
     var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
@@ -922,24 +946,31 @@ final class SystemScreen: NSObject, SCStreamOutput, SCStreamDelegate {
 
 // MARK: who else is using the microphone (Zoom, Chrome with Meet, FaceTime...)
 
-/// The calls going on: the apps holding the microphone that are calls (see callAppName), by name, with their process ids.
-func callProcesses() -> [(name: String, pid: pid_t)] {
-    var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-    let system = AudioObjectID(kAudioObjectSystemObject)
-    var size: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr else { return [] }
-    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-    AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &ids)
-    var out: [(name: String, pid: pid_t)] = []
-    for id in ids where prop(id, kAudioProcessPropertyIsRunningInput, UInt32(0)) != 0 {
+/// The calls going on: the apps holding the microphone that are calls (see callAppName), by name, with their process ids and the
+/// microphone each one uses (a real device with input; nil when it only uses an aggregate device of its own).
+func callProcesses() -> [(name: String, pid: pid_t, mic: AudioObjectID?)] {
+    var out: [(name: String, pid: pid_t, mic: AudioObjectID?)] = []
+    for id in objects(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList) where prop(id, kAudioProcessPropertyIsRunningInput, UInt32(0)) != 0 {
         let pid: pid_t = prop(id, kAudioProcessPropertyPID, 0)
         guard pid != getpid() else { continue }
         let bundle = prop(id, kAudioProcessPropertyBundleID, "" as CFString) as String
         var path = [CChar](repeating: 0, count: 4096)
         proc_pidpath(pid, &path, UInt32(path.count))
-        if let name = callAppName(bundle: bundle, path: String(cString: path), name: NSRunningApplication(processIdentifier: pid)?.localizedName) { out.append((name, pid)) }
+        guard let name = callAppName(bundle: bundle, path: String(cString: path), name: NSRunningApplication(processIdentifier: pid)?.localizedName) else { continue }
+        let mic = objects(id, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeInput).first {
+            prop($0, kAudioDevicePropertyTransportType, UInt32(0)) != kAudioDeviceTransportTypeAggregate && !objects($0, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput).isEmpty
+        }
+        out.append((name, pid, mic))
     }
     return out
+}
+
+/// The microphone the call uses, so Waffle hears what the call hears and does not open another one: opening a Bluetooth headset's
+/// mic switches it to its call mode, which spoils its sound while the call uses the Mac's own mic. Nil with no call, or calls on
+/// different mics: then the system's default input.
+func callMic() -> AudioObjectID? {
+    let mics = Set(callProcesses().compactMap(\.mic))
+    return mics.count == 1 ? mics.first : nil
 }
 
 /// Names of the calls going on, once each, sorted.

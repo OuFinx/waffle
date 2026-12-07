@@ -68,6 +68,7 @@ Then join a call: Waffle notices the call app taking the microphone (Zoom, Teams
 - **Edge tab and popup**: a small tab at the screen edge shows live sound levels; click it for the transcript as a chat, with a notes field. Pin it to keep it open.
 - **Mute yourself in Waffle** when you mostly listen: your microphone stops being transcribed, the call still hears you. Muted in Zoom, Waffle stops transcribing you too.
 - **Headphones or speakers**: on speakers, an echo check keeps the other side's voice out of "Me" (no Apple echo cancellation: it could cut the call app's mic); on headphones, your voice stays untouched.
+- **Same microphone as the call**: Waffle listens through the mic your call app uses, so it never opens a second one (opening a Bluetooth headset's mic would switch it to its muffled call mode).
 - **Keeps going**: AirPods connecting, a monitor unplugged, the Mac waking from sleep: capture picks up again by itself.
 - **Stops by itself** when the call app releases the microphone or after a long silence.
 
